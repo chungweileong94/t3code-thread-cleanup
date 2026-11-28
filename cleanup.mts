@@ -24,7 +24,7 @@ const SIDEBAR_FILTER = "host_id = 'local' AND source_kind = 'vscode' AND missing
 // DatabaseSync was renamed to Database in Node 26.
 const Database = ("Database" in sqlite ? sqlite.Database : sqlite.DatabaseSync) as typeof sqlite.DatabaseSync;
 
-type Thread = { id: string; updated: string; active: number; parent: string | null; pinned: number; worktree: string | null };
+type Thread = { id: string; updated: string; settledOverride: string | null; active: number; parent: string | null; pinned: number; worktree: string | null };
 type CodexRow = { id: string; originator: string | null; source: string; rollout: string; updated: number };
 type Session = CodexRow & { parent: string | null };
 type Inventory = {
@@ -46,10 +46,11 @@ function readDb<T>(path: string, read: (db: sqlite.DatabaseSync) => T): T {
   }
 }
 
-function readThreads() {
+function readThreads(includeRefs = true) {
   return readDb(join(T3_HOME, "userdata", "statev2.sqlite"), db => {
     const rows = db.prepare(`
       SELECT t.thread_id AS id, t.updated_at AS updated,
+             json_extract(t.payload_json, '$.settledOverride') AS settledOverride,
              EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r
                     WHERE r.thread_id = t.thread_id AND r.status IN (${ACTIVE_RUNS.map(() => "?").join(",")})) AS active,
              json_extract(t.payload_json, '$.lineage.parentThreadId') AS parent,
@@ -59,6 +60,7 @@ function readThreads() {
     `).all(...ACTIVE_RUNS) as Thread[];
     const threads = new Map(rows.map(row => [row.id, row]));
     const refs = new Map<string, Set<string>>();
+    if (!includeRefs) return { threads, refs };
     const candidates = ["payload_json", "resume_cursor_json", "runtime_payload_json", "session_id",
       "provider_session_id", "provider_thread_id"];
     for (const table of ["orchestration_v2_projection_provider_threads", "orchestration_v2_projection_provider_sessions",
@@ -128,7 +130,7 @@ function descendants(seeds: Iterable<string>, sessions: Map<string, Session>): S
 }
 
 function oldThreads(threads: Map<string, Thread>, cutoff: number): Set<string> {
-  const old = new Set([...threads.values()].filter(t => !t.active && Date.parse(t.updated) < cutoff).map(t => t.id));
+  const old = new Set([...threads.values()].filter(t => t.settledOverride === "settled" && !t.active && Date.parse(t.updated) < cutoff).map(t => t.id));
   for (const thread of threads.values()) {
     if (old.has(thread.id)) continue;
     let parent = thread.parent;
@@ -138,17 +140,26 @@ function oldThreads(threads: Map<string, Thread>, cutoff: number): Set<string> {
   return old;
 }
 
-function codexCandidates(state: Inventory, removeThreads: Set<string>): Map<string, Session> {
-  const survivingRefs = [...state.refs].flatMap(([id, refs]) => removeThreads.has(id) ? [] : [...refs]);
-  const protectedIds = descendants(survivingRefs, state.sessions);
-  const owned = descendants([...state.sessions.values()].filter(s => s.originator === "T3 Code").map(s => s.id),
-    state.sessions);
-  return new Map([...state.sessions].filter(([id]) => owned.has(id) && !protectedIds.has(id)));
+function referencedSessions(state: Inventory, threadIds: Iterable<string>): Set<string> {
+  const refs = [...threadIds].flatMap(id => [...(state.refs.get(id) ?? [])]);
+  return descendants(refs, state.sessions);
 }
 
-function sidebarCandidates(state: Inventory, removeSessions: Map<string, Session>): Set<string> {
-  return new Set([...state.catalog].filter(id => UUID.test(id) &&
-    (removeSessions.has(id) || (!state.sessions.has(id) && !state.rollouts.has(id)))));
+function cleanupTargets(state: Inventory, scope: Set<string>, removeThreads = new Set<string>()) {
+  const survivors = [...state.threads.keys()].filter(id => !removeThreads.has(id));
+  const protectedIds = referencedSessions(state, survivors);
+  const owned = descendants([...state.sessions.values()].filter(s => s.originator === "T3 Code").map(s => s.id),
+    state.sessions);
+  const eligible = [...scope].filter(id => !protectedIds.has(id));
+  const sessions = new Map<string, Session>();
+  const sidebar = new Set<string>();
+  for (const id of eligible) {
+    const session = state.sessions.get(id);
+    if (session && owned.has(id)) sessions.set(id, session);
+    if (state.catalog.has(id) && UUID.test(id) &&
+        (sessions.has(id) || (!session && !state.rollouts.has(id)))) sidebar.add(id);
+  }
+  return { sessions, sidebar };
 }
 
 function run(name: string, args: string[], timeout: number, env = process.env) {
@@ -271,24 +282,28 @@ class T3Rpc {
   }
 }
 
-async function deleteThreads(ids: Set<string>): Promise<void> {
-  if (!ids.size) return;
+async function deleteThreads(ids: Set<string>, cutoff: number): Promise<Set<string>> {
+  const deleted = new Set<string>();
+  if (!ids.size) return deleted;
   const ordered = [...ids].sort();
   await withT3Connection(true, async rpc => {
-    let deleted = 0;
     for (let start = 0; start < ordered.length; start += 50) {
       const batch = ordered.slice(start, start + 50);
+      const dispatched = [];
       for (const threadId of await rpc.visible(batch)) {
+        if (!ids.has(threadId) || !oldThreads(readThreads(false).threads, cutoff).has(threadId)) continue;
         const receipt = await rpc.call<{ sequence: number }>("orchestration.dispatchCommand", {
           type: "thread.delete", commandId: randomUUID(), threadId,
         });
         if (!Number.isInteger(receipt?.sequence)) throw new Error("T3 Code did not return a deletion receipt");
-        deleted++;
+        dispatched.push(threadId);
       }
-      if ((await rpc.visible(batch)).length) throw new Error("Deleted threads remain visible in T3 Code");
-      console.log(`Confirmed ${deleted} T3 Code thread deletions`);
+      if (dispatched.length && (await rpc.visible(dispatched)).length) throw new Error("Deleted threads remain visible in T3 Code");
+      for (const id of dispatched) deleted.add(id);
+      console.log(`Confirmed ${deleted.size} T3 Code thread deletions`);
     }
   });
+  return deleted;
 }
 
 function sessionUpdated(id: string) {
@@ -384,7 +399,7 @@ async function main(): Promise<void> {
   if (values.help) {
     console.log(`Usage: t3code-thread-cleanup [--days N] [--apply] [--restart-desktop]
 
-  --days N           T3 Code inactivity cutoff in days (default: 7)
+  --days N           Settled thread inactivity cutoff in days (default: 7)
   --apply            Perform cleanup on this Mac (default: dry run)
   --restart-desktop  Restart ChatGPT Desktop only if it is open
 `);
@@ -396,31 +411,34 @@ async function main(): Promise<void> {
   const cutoff = Date.now() - days * 86400000;
   const state = inventory();
   const old = oldThreads(state.threads, cutoff);
-  const sessions = codexCandidates(state, old);
-  const sidebar = sidebarCandidates(state, sessions);
+  const { sessions, sidebar } = cleanupTargets(state, referencedSessions(state, old), old);
   const selected = [...state.threads.values()].filter(t => old.has(t.id));
   const worktrees = new Set(selected.flatMap(t => t.worktree ? [t.worktree] : []));
   console.log(`${values.apply ? "Applying" : "Dry run"} · T3 Code inactivity cutoff ${new Date(cutoff).toISOString()}`);
-  console.log(`${old.size} T3 Code threads (${selected.filter(t => t.pinned).length} pinned), ` +
+  console.log(`${old.size} settled T3 Code threads (${selected.filter(t => t.pinned).length} pinned), ` +
     `${sessions.size} Codex sessions, ${sidebar.size} desktop index entries`);
   if (worktrees.size) console.log(`${worktrees.size} associated worktree paths may be subject to T3 Code's cleanup settings.`);
   if (!values.apply) return;
 
-  const eligibleThreads = oldThreads(readThreads().threads, cutoff);
-  await deleteThreads(new Set([...old].filter(id => eligibleThreads.has(id))));
-  const eligibleSessions = codexCandidates(inventory(), new Set());
-  const failures = deleteSessions(new Map([...eligibleSessions].filter(([id]) => sessions.has(id))));
-  const eligibleSidebar = sidebarCandidates(inventory(), new Map());
-  const result = pruneSidebar(new Set([...sidebar].filter(id => eligibleSidebar.has(id))));
+  const deleted = await deleteThreads(old, cutoff);
+  const scope = referencedSessions(state, deleted);
+  const eligible = cleanupTargets(inventory(), scope);
+  const targets = new Map([...sessions].filter(([id]) => eligible.sessions.has(id)));
+  const failures = deleteSessions(targets);
+  const after = inventory();
+  const stale = cleanupTargets(after, scope).sidebar;
+  const sidebarTargets = new Set([...sidebar].filter(id =>
+    stale.has(id) && !after.sessions.has(id) && !after.rollouts.has(id)));
+  const result = pruneSidebar(sidebarTargets);
   console.log(`Removed ${result.removed} stale desktop index entries` + (result.backup ? ` · backup ${result.backup}` : ""));
   if (values["restart-desktop"]) console.log("ChatGPT Desktop " + await restartDesktop());
 
   const final = inventory();
   const oldRemaining = [...oldThreads(final.threads, cutoff)].filter(id => old.has(id)).length;
-  const orphans = codexCandidates(final, new Set());
-  const orphanRemaining = [...sessions.keys()].filter(id =>
-    orphans.has(id) || (final.rollouts.has(id) && !final.sessions.has(id))).length;
-  const staleRemaining = sidebarCandidates(final, new Map()).size;
+  const remaining = cleanupTargets(final, scope);
+  const orphanRemaining = [...targets.keys()].filter(id =>
+    remaining.sessions.has(id) || (final.rollouts.has(id) && !final.sessions.has(id))).length;
+  const staleRemaining = [...sidebarTargets].filter(id => remaining.sidebar.has(id)).length;
   console.log(`Verified ${oldRemaining} planned old threads, ${orphanRemaining} planned orphan sessions, ` +
     `and ${staleRemaining} stale index entries remain`);
   if (failures || oldRemaining || orphanRemaining || staleRemaining) {

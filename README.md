@@ -9,7 +9,9 @@ t3code-thread-cleanup --apply --restart-desktop
 
 Use `--days N` to change the seven-day inactivity cutoff. With `--restart-desktop`, the tool restarts ChatGPT Desktop only if it is already open. Omit the flag to skip the restart.
 
-The tool deletes inactive threads through the local T3 Code server. It then checks which Codex sessions the surviving T3 Code threads reference and runs `codex delete` for unreferenced sessions created by T3 Code. It backs up stale local Codex sidebar entries under `~/.codex/sqlite/` before removing them. Sidebar entries cached for a different Mac are left alone. Worktree cleanup follows the local T3 Code settings. The dry run includes pinned threads if they are old enough. Standalone Codex sessions and regular ChatGPT history are outside the cleanup.
+Cleanup requires T3 Code to mark a thread as settled, its last update to precede the inactivity cutoff, and all its runs to be inactive. Cleanup also keeps ancestors of retained threads. The tool rechecks eligibility immediately before requesting each deletion from the local T3 Code server. Worktree cleanup follows the local T3 Code settings.
+
+Codex cleanup covers T3 Code sessions referenced by confirmed thread deletions and their descendant sessions. Surviving threads protect their referenced sessions and descendants. The tool backs up matching stale local sidebar entries under `~/.codex/sqlite/` before removing them. Sessions and sidebar entries with no link to a selected thread are preserved.
 
 ## Installation
 
