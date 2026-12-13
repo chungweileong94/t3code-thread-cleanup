@@ -1,11 +1,9 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-  closeSync, existsSync, fsyncSync, globSync, openSync, readFileSync, realpathSync, writeFileSync,
-} from "node:fs";
+import { existsSync, globSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import * as sqlite from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -340,29 +338,19 @@ function deleteSessions(targets: Map<string, Session>): number {
   return errors;
 }
 
-function pruneSidebar(targets: Set<string>): { removed: number; backup?: string } {
-  if (!targets.size) return { removed: 0 };
+function pruneSidebar(targets: Set<string>): number {
+  if (!targets.size) return 0;
   if (!existsSync(SIDEBAR_DB)) throw new Error("Codex Desktop sidebar database no longer exists");
   const db = new Database(SIDEBAR_DB, { timeout: 25000, enableForeignKeyConstraints: false });
   try {
     db.exec("BEGIN IMMEDIATE");
-    const rows = db.prepare(`SELECT * FROM local_thread_catalog WHERE ${SIDEBAR_FILTER}`).all()
+    const rows = db.prepare(`SELECT thread_id FROM local_thread_catalog WHERE ${SIDEBAR_FILTER}`).all()
       .filter(row => typeof row.thread_id === "string" && targets.has(row.thread_id));
-    if (!rows.length) return { removed: 0 };
-    const stamp = new Date().toISOString().replace(/[-:.]/g, "");
-    const backup = join(dirname(SIDEBAR_DB), `sidebar-cleanup-${stamp}.json`);
-    const fd = openSync(backup, "wx", 0o600);
-    try {
-      writeFileSync(fd, JSON.stringify(rows));
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
     const deleteRow = db.prepare(`DELETE FROM local_thread_catalog WHERE ${SIDEBAR_FILTER} AND thread_id = ?`);
     const removed = rows.reduce((count, row) => count + Number(deleteRow.run(row.thread_id).changes), 0);
     if (removed !== rows.length) throw new Error("Unexpected sidebar index row count");
     db.exec("COMMIT");
-    return { removed, backup };
+    return removed;
   } finally {
     db.close();
   }
@@ -429,8 +417,8 @@ async function main(): Promise<void> {
   const stale = cleanupTargets(after, scope).sidebar;
   const sidebarTargets = new Set([...sidebar].filter(id =>
     stale.has(id) && !after.sessions.has(id) && !after.rollouts.has(id)));
-  const result = pruneSidebar(sidebarTargets);
-  console.log(`Removed ${result.removed} stale desktop index entries` + (result.backup ? ` · backup ${result.backup}` : ""));
+  const removed = pruneSidebar(sidebarTargets);
+  console.log(`Removed ${removed} stale desktop index entries`);
   if (values["restart-desktop"]) console.log("ChatGPT Desktop " + await restartDesktop());
 
   const final = inventory();
